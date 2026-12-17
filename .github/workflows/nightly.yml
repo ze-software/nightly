@@ -1,0 +1,373 @@
+# Builds the nightly development site, https://nightly.ze-software.net/, from
+# the main branch of ze-software/ze: Ze's preview build under ze/, and the
+# homepage router lab's emulator SDK and image under router-lab/. The
+# publication steps are third_party/unkernel/nightly.py of the Ze commit
+# being built; its README section "Publish the nightly site" names the layout.
+#
+# A project is rebuilt only when its source differs from its live build: Ze
+# when the commit differs from the live ze/build.json, the router lab when
+# the lab build identity differs from the live router-lab/build.json. A Pages
+# deployment replaces the whole site and writes no git history, so every
+# project not rebuilt, or whose build failed, is copied unchanged from the
+# live site into the new deployment, and a failed build still fails the run.
+# Nothing is deployed when every project's files equal the live ones.
+#
+# The upload and the deployment are separate jobs: on 2026-12-16 a
+# deploy-pages step in the job that had just run upload-pages-artifact found
+# no artifact (run 49876151694, first attempt; its rerun deployed).
+name: nightly
+
+on:
+  schedule:
+    - cron: "29 2 * * *"
+  # Also the re-arm: GitHub disables a schedule after 60 days without
+  # repository activity, and this repository rarely changes.
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Ze commit to build, as its full 40-digit hex id (empty: the tip of main)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  # Names the one Ze commit every job builds, and the live site's address,
+  # read from nightly.py so that the address is declared once.
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      base: ${{ steps.resolve.outputs.base }}
+    steps:
+      - name: Check the requested commit
+        env:
+          REQUESTED: ${{ inputs.commit }}
+        run: |
+          if [[ -n $REQUESTED && ! $REQUESTED =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The commit input is not a full 40-digit lowercase hex commit id. Dispatch again with the output of git rev-parse <commit> in the Ze checkout, or leave the input empty to build main."
+            exit 1
+          fi
+      - name: Check out the publication script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ze-software/ze
+          ref: ${{ inputs.commit || 'main' }}
+          persist-credentials: false
+          sparse-checkout: third_party/unkernel/nightly.py
+          sparse-checkout-cone-mode: false
+      - name: Name the commit and the site address
+        id: resolve
+        run: |
+          commit=$(git rev-parse HEAD)
+          base=$(python3 -I -c 'import sys; sys.path.insert(0, "third_party/unkernel"); import nightly; print(nightly.DEFAULT_BASE_URL)')
+          echo "Building ze-software/ze $commit for $base"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+  ze:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      rebuild: ${{ steps.live.outputs.rebuild }}
+    env:
+      COMMIT: ${{ needs.source.outputs.commit }}
+      BASE: ${{ needs.source.outputs.base }}
+    steps:
+      - name: Check out Ze
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ze-software/ze
+          ref: ${{ needs.source.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare with the live Ze build
+        id: live
+        run: |
+          url="${BASE}ze/build.json"
+          if ! code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/live-ze.json" -w '%{http_code}' "$url"); then
+            echo "::error::Could not read $url, so this run cannot tell whether Ze is current. Check the live site: curl -sSI $url"
+            exit 1
+          fi
+          live=""
+          case $code in
+            404) echo "$url answers 404: no Ze build is published yet." ;;
+            200)
+              live=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["commit"])' "$RUNNER_TEMP/live-ze.json" 2>/dev/null) || live=""
+              [[ -n $live ]] || echo "::warning::$url names no commit; the new build replaces it."
+              ;;
+            *)
+              echo "::error::$url answered HTTP $code, so this run cannot tell whether Ze is current. Check the live site: curl -sSI $url"
+              exit 1
+              ;;
+          esac
+          if [[ $live == "$COMMIT" ]]; then
+            echo "Ze is current: the live build is commit $COMMIT, so nothing is built." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Ze: the live build is commit ${live:-(none)}, building $COMMIT." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Select the pinned bootstrap Go
+        if: steps.live.outputs.rebuild == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prepare both Linux targets
+        if: steps.live.outputs.rebuild == 'true'
+        run: ./le --name nightly build preview run output "$RUNNER_TEMP/ze-preview"
+      - name: Check the downloadable bundle
+        if: steps.live.outputs.rebuild == 'true'
+        run: ./le --name nightly build preview check path "$RUNNER_TEMP/ze-preview"
+      # publish-ze strips the router lab's copy of the arm64 binary with the
+      # llvm-strip of the LLVM the lab build pins, found through LLVM_CONFIG,
+      # which this installer prints; it refuses without one.
+      - name: Install the LLVM publish-ze strips with
+        if: steps.live.outputs.rebuild == 'true'
+        run: |
+          # The redirect runs as the runner user on purpose: only the installer
+          # needs root, and the file it writes must stay readable to later steps.
+          # shellcheck disable=SC2024
+          sudo bash third_party/unkernel/install-toolchain.sh > "$RUNNER_TEMP/toolchain.sh"
+          # The installed versions, as comments, then the lines publish-ze reads.
+          cat "$RUNNER_TEMP/toolchain.sh"
+      - name: Publish ze/ from the checked bundle
+        if: steps.live.outputs.rebuild == 'true'
+        run: |
+          . "$RUNNER_TEMP/toolchain.sh"
+          python3 third_party/unkernel/nightly.py publish-ze "$RUNNER_TEMP/ze-preview" "$RUNNER_TEMP/site"
+      # Uploaded only when every step above passed, so a failed build never
+      # reaches the deployment: the site job then copies the live ze/.
+      - name: Hand ze/ to the site job
+        if: steps.live.outputs.rebuild == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-ze
+          path: ${{ runner.temp }}/site/ze/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  router-lab:
+    needs: source
+    runs-on: ubuntu-24.04
+    # A cold build compiles the patched LLD, the kernel and the guest
+    # userland on four processors; GitHub stops a job at 6 hours.
+    timeout-minutes: 330
+    outputs:
+      rebuild: ${{ steps.live.outputs.rebuild }}
+    env:
+      COMMIT: ${{ needs.source.outputs.commit }}
+      BASE: ${{ needs.source.outputs.base }}
+    steps:
+      - name: Check out Ze
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ze-software/ze
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - name: Compare with the live lab build
+        id: live
+        run: |
+          identity=$(bash third_party/unkernel/build-image.sh --lab-identity)
+          if [[ ! $identity =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::build-image.sh --lab-identity printed no lab build identity, so this run cannot tell whether the lab is current. Run it in the Ze checkout at $COMMIT to see why."
+            exit 1
+          fi
+          url="${BASE}router-lab/build.json"
+          if ! code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/live-router-lab.json" -w '%{http_code}' "$url"); then
+            echo "::error::Could not read $url, so this run cannot tell whether the lab is current. Check the live site: curl -sSI $url"
+            exit 1
+          fi
+          live=""
+          case $code in
+            404) echo "$url answers 404: no lab build is published yet." ;;
+            200)
+              live=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$RUNNER_TEMP/live-router-lab.json" 2>/dev/null) || live=""
+              [[ -n $live ]] || echo "::warning::$url names no lab build identity; the new build replaces it."
+              ;;
+            *)
+              echo "::error::$url answered HTTP $code, so this run cannot tell whether the lab is current. Check the live site: curl -sSI $url"
+              exit 1
+              ;;
+          esac
+          if [[ $live == "$identity" ]]; then
+            echo "The router lab is current: the live build is lab build $identity, so nothing is built." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Router lab: the live build is lab build ${live:-(none)}, building $identity from $COMMIT." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the lab build toolchain
+        if: steps.live.outputs.rebuild == 'true'
+        run: |
+          df -h
+          # The redirect runs as the runner user on purpose: only the installer
+          # needs root, and the file it writes must stay readable to later steps.
+          # shellcheck disable=SC2024
+          sudo bash third_party/unkernel/install-toolchain.sh > "$RUNNER_TEMP/toolchain.sh"
+          # The installed versions, as comments, then the lines the build reads.
+          cat "$RUNNER_TEMP/toolchain.sh"
+          df -h
+      - name: Build the runtime, the SDK and the image
+        if: steps.live.outputs.rebuild == 'true'
+        run: |
+          . "$RUNNER_TEMP/toolchain.sh"
+          df -h
+          bash third_party/unkernel/build-image.sh "$RUNNER_TEMP/router-lab"
+          df -h
+      - name: Publish router-lab/ from the build
+        if: steps.live.outputs.rebuild == 'true'
+        run: |
+          # publish-router-lab records the toolchain versions it reads here.
+          . "$RUNNER_TEMP/toolchain.sh"
+          python3 third_party/unkernel/nightly.py publish-router-lab "$RUNNER_TEMP/router-lab" "$RUNNER_TEMP/site"
+          df -h
+      # Uploaded only when the build and its publication checks passed, so the
+      # live lab build stays served when either fails.
+      - name: Hand router-lab/ to the site job
+        if: steps.live.outputs.rebuild == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-router-lab
+          path: ${{ runner.temp }}/site/router-lab/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Assembles the deployment: the rebuilt projects, every other project
+  # copied from the live site, and the root index. It runs when a build job
+  # failed too, so that the other project's new build is still deployed.
+  site:
+    needs: [source, ze, router-lab]
+    if: ${{ !cancelled() && needs.source.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      deploy: ${{ steps.compare.outputs.deploy }}
+    env:
+      BASE: ${{ needs.source.outputs.base }}
+      ZE_BUILT: ${{ needs.ze.result == 'success' && needs.ze.outputs.rebuild == 'true' }}
+      LAB_BUILT: ${{ needs.router-lab.result == 'success' && needs.router-lab.outputs.rebuild == 'true' }}
+      ZE_RESULT: ${{ needs.ze.result }}
+      LAB_RESULT: ${{ needs.router-lab.result }}
+    steps:
+      - name: Report what was built
+        id: built
+        run: |
+          for entry in "ze $ZE_RESULT $ZE_BUILT" "router-lab $LAB_RESULT $LAB_BUILT"; do
+            read -r project result built <<< "$entry"
+            if [[ $built == true ]]; then
+              echo "$project: rebuilt."
+            elif [[ $result == success ]]; then
+              echo "$project: current, its live files stay."
+            else
+              echo "$project: build $result, its live files stay and this run fails."
+            fi
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ $ZE_BUILT == true || $LAB_BUILT == true ]]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No project was rebuilt, so nothing is deployed." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out the publication script
+        if: steps.built.outputs.any == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ze-software/ze
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: third_party/unkernel/nightly.py
+          sparse-checkout-cone-mode: false
+      - name: Take the new ze/
+        if: steps.built.outputs.any == 'true' && env.ZE_BUILT == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-ze
+          path: ${{ runner.temp }}/site/ze
+      - name: Take the new router-lab/
+        if: steps.built.outputs.any == 'true' && env.LAB_BUILT == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-router-lab
+          path: ${{ runner.temp }}/site/router-lab
+      - name: Copy every project not rebuilt from the live site
+        if: steps.built.outputs.any == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          for project in ze router-lab; do
+            [[ -d $RUNNER_TEMP/site/$project ]] && continue
+            url="${BASE}${project}/SHA256SUMS"
+            if ! code=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "$url"); then
+              echo "::error::Could not read $url, so the live $project/ cannot be carried into the deployment. Check the live site: curl -sSI $url"
+              exit 1
+            fi
+            case $code in
+              200) python3 third_party/unkernel/nightly.py carry-forward "$project" "$RUNNER_TEMP/site" "$BASE" ;;
+              404) echo "::warning::$project has no live build and none was built in this run, so the deployment holds no $project/." ;;
+              *)
+                echo "::error::$url answered HTTP $code, so the live $project/ cannot be carried into the deployment. Check the live site: curl -sSI $url"
+                exit 1
+                ;;
+            esac
+          done
+      - name: Compare each project with the live site
+        id: compare
+        if: steps.built.outputs.any == 'true'
+        run: |
+          shopt -s nullglob
+          deploy=false
+          for listing in "$RUNNER_TEMP/site"/*/SHA256SUMS; do
+            project=$(basename "$(dirname "$listing")")
+            url="${BASE}${project}/SHA256SUMS"
+            if ! code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/live-$project.sums" -w '%{http_code}' "$url"); then
+              echo "::error::Could not read $url to compare it with the new $project/. Check the live site: curl -sSI $url"
+              exit 1
+            fi
+            if [[ $code == 200 ]] && cmp -s "$listing" "$RUNNER_TEMP/live-$project.sums"; then
+              echo "$project: the same files as the live site." | tee -a "$GITHUB_STEP_SUMMARY"
+            elif [[ $code == 200 || $code == 404 ]]; then
+              echo "$project: changed, deploying." | tee -a "$GITHUB_STEP_SUMMARY"
+              deploy=true
+            else
+              echo "::error::$url answered HTTP $code, so the new $project/ cannot be compared with the live one. Check the live site: curl -sSI $url"
+              exit 1
+            fi
+          done
+          if [[ $deploy == false ]]; then
+            echo "Every project's files equal the live ones, so nothing is deployed." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+      - name: Write the root index
+        if: steps.compare.outputs.deploy == 'true'
+        run: python3 third_party/unkernel/nightly.py index "$RUNNER_TEMP/site"
+      - name: Upload the site
+        if: steps.compare.outputs.deploy == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: site
+    if: ${{ !cancelled() && needs.site.result == 'success' && needs.site.outputs.deploy == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy the uploaded site
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
