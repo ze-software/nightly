@@ -2,9 +2,11 @@
 
 Rolling development builds of the `main` branch of
 [Ze](https://github.com/ze-software/ze), published at
-<https://nightly.ze-software.net/>. They are unsigned and they are not
-releases: no GitHub Release or tag is made, and each build replaces the one
-before it.
+<https://nightly.ze-software.net/>. The daily site holds only the latest build
+and is overwritten each night: no GitHub Release or tag is made for it. When a
+build should remain downloadable, `.github/workflows/prerelease.yml` saves an
+unsigned GitHub Pre-release in this repository carrying both Linux archives and
+the matching Ze source archive.
 
 ## What the site holds
 
@@ -24,7 +26,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 The site is written by `third_party/unkernel/nightly.py` of the Ze commit
 being built; Ze's `third_party/unkernel/README.md`, "Publish the nightly
-site", describes every file. The repository holds only the workflow and this
+site", describes every file. The repository holds only the workflows and this
 README: the site is deployed as a GitHub Pages artifact, so no build output
 is ever committed.
 
@@ -48,6 +50,22 @@ gh workflow run nightly.yml --repo ze-software/nightly -f commit=<full commit id
 
 GitHub disables a schedule after 60 days without activity in the repository;
 a run started by hand re-arms it.
+
+## Saved pre-releases
+
+`.github/workflows/prerelease.yml` runs only when started by hand. It builds
+and checks the Linux `amd64` and `arm64` preview archives from the chosen
+`ze-software/ze` tag or commit (defaulting to `main`), packs the exact Ze
+source tree with `git archive` into `ze-<version>-source.tar.gz`, and attaches
+both binary archives, the source archive, `manifest.json`, and `SHA256SUMS` to
+a new GitHub Pre-release (`--prerelease --latest=false`) in this repository.
+Because the source archive travels with the binaries, saved snapshots remain
+complete and repeatable even if `ze-software/ze` git history changes later.
+
+```sh
+gh workflow run prerelease.yml --repo ze-software/nightly
+gh workflow run prerelease.yml --repo ze-software/nightly -f ref=<tag or commit>
+```
 
 ## Who controls what the homepage runs
 

@@ -1,0 +1,302 @@
+# Saves an immutable GitHub Pre-release on ze-software/nightly for a chosen
+# tag or commit of ze-software/ze. Unlike the rolling daily site deployed by
+# nightly.yml, a pre-release keeps its own copy of both Linux archives and the
+# exact Ze source archive (git archive), so the snapshot remains repeatable
+# and AGPLv3-complete even if ze-software/ze history changes later.
+#
+# It runs only on manual dispatch (workflow_dispatch) and never creates a tag
+# or release on ze-software/ze. Only the publish job holds contents: write,
+# and it executes no code from ze-software/ze.
+name: prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ze tag or full 40-digit commit to save (empty: the tip of main)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  # Resolves and validates the one Ze commit and the live site address read
+  # from nightly.py so that the address stays declared once.
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      base: ${{ steps.resolve.outputs.base }}
+    steps:
+      - name: Check the requested ref
+        env:
+          REQUESTED: ${{ inputs.ref }}
+        run: |
+          if [[ -n $REQUESTED ]]; then
+            if [[ ! $REQUESTED =~ ^[A-Za-z0-9._/-]+$ ]] ||
+               [[ $REQUESTED == *..* ]] ||
+               [[ $REQUESTED == -* ]] ||
+               [[ $REQUESTED == /* ]] ||
+               [[ $REQUESTED == */ ]]; then
+              echo "::error::The ref input '$REQUESTED' is not a valid git tag or commit id. Dispatch again with a tag name (for example nightly-26.51.60), a full 40-digit commit id, or leave it empty to save main."
+              exit 1
+            fi
+          fi
+      - name: Check out the publication script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ze-software/ze
+          ref: ${{ inputs.ref || 'main' }}
+          persist-credentials: false
+          sparse-checkout: third_party/unkernel/nightly.py
+          sparse-checkout-cone-mode: false
+      - name: Name the commit, ref and site address
+        id: resolve
+        env:
+          REQUESTED: ${{ inputs.ref }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          base=$(python3 -I -c 'import sys; sys.path.insert(0, "third_party/unkernel"); import nightly; print(nightly.DEFAULT_BASE_URL)')
+          ref_name=${REQUESTED:-main}
+          echo "Saving ze-software/ze $ref_name ($commit) using $base for day-digit checks"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref_name" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
+  # Builds and checks both Linux preview archives, exports the exact Ze source
+  # archive, and stages the checksummed asset set under read-only permissions.
+  build:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      build_date: ${{ steps.metadata.outputs.build_date }}
+    env:
+      COMMIT: ${{ needs.source.outputs.commit }}
+      BASE: ${{ needs.source.outputs.base }}
+    steps:
+      # fetch-depth 0 fetches every branch and every tag: the preview
+      # producer reads the history, and next-index reads the day's release tags.
+      - name: Check out Ze
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ze-software/ze
+          ref: ${{ needs.source.outputs.commit }}
+          path: ze
+          fetch-depth: 0
+          persist-credentials: false
+      # Read existing nightly-YY.WW.D[0-9] tags in ze-software/nightly so a
+      # pre-release never collides with an earlier pre-release of the same day.
+      - name: Check out nightly tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: nightly-repo
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: README.md
+          sparse-checkout-cone-mode: false
+      - name: Select the pinned bootstrap Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: ze/go.mod
+          cache: false
+      - name: Fetch the live Ze build descriptor
+        run: |
+          url="${BASE}ze/build.json"
+          if ! code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/live-ze.json" -w '%{http_code}' "$url"); then
+            echo "::error::Could not read $url, so this run cannot pick the next unused digit of the day. Check the live site: curl -sSI $url"
+            exit 1
+          fi
+          case $code in
+            404)
+              echo "$url answers 404: no Ze build is published yet."
+              # next-index reads a missing file as no live build.
+              rm -f "$RUNNER_TEMP/live-ze.json"
+              ;;
+            200)
+              echo "Fetched $url."
+              ;;
+            *)
+              echo "::error::$url answered HTTP $code, so this run cannot pick the next unused digit of the day. Check the live site: curl -sSI $url"
+              exit 1
+              ;;
+          esac
+      - name: Choose the build's digit of the day
+        id: digit
+        run: |
+          base_index=$(python3 ze/third_party/unkernel/nightly.py next-index "$RUNNER_TEMP/live-ze.json" "$GITHUB_WORKSPACE/ze")
+          day=$(date -u +%g.%V.%u)
+          index=$base_index
+          highest=-1
+          while IFS= read -r tag; do
+            [[ -z $tag ]] && continue
+            d=${tag: -1}
+            if (( d > highest )); then
+              highest=$d
+            fi
+          done < <(git -C nightly-repo tag --list "nightly-${day}[0-9]")
+          if (( highest >= 0 && highest + 1 > index )); then
+            index=$(( highest + 1 ))
+          fi
+          if (( index > 9 )); then
+            echo "::error::UTC day $day already used digit 9, so no pre-release digit remains today. Dispatch again after 00:00 UTC."
+            exit 1
+          fi
+          echo "Pre-release: taking digit $index for UTC day $day (next-index=$base_index, highest-tag=$highest)." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "index=$index" >> "$GITHUB_OUTPUT"
+      - name: Prepare both Linux targets
+        env:
+          INDEX: ${{ steps.digit.outputs.index }}
+        run: |
+          cd ze
+          ./le --name nightly build preview run output "$RUNNER_TEMP/ze-preview" index "$INDEX"
+      - name: Check the downloadable bundle
+        run: |
+          cd ze
+          ./le --name nightly build preview check path "$RUNNER_TEMP/ze-preview"
+      - name: Read and validate build metadata
+        id: metadata
+        run: |
+          version=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$RUNNER_TEMP/ze-preview/manifest.json")
+          build_date=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["source"]["build-date"])' "$RUNNER_TEMP/ze-preview/manifest.json")
+          if [[ ! $version =~ ^nightly-[0-9]{2}\.[0-9]{2}\.[1-7][0-9]$ ]]; then
+            echo "::error::Preview version '$version' is not a clean nightly-YY.WW.DR name (dirty or unexpected version)."
+            exit 1
+          fi
+          if git -C nightly-repo rev-parse --verify --quiet "refs/tags/$version" >/dev/null; then
+            echo "::error::Tag '$version' already exists in $GITHUB_REPOSITORY. Refusing to overwrite an existing pre-release."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build_date=$build_date" >> "$GITHUB_OUTPUT"
+          echo "Validated version $version (built $build_date)." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Stage binaries, source archive, manifest and checksums
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          stage="$RUNNER_TEMP/prerelease"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "$RUNNER_TEMP/ze-preview/ze-${VERSION}-linux-amd64.tar.gz" "$stage/ze-${VERSION}-linux-amd64.tar.gz"
+          cp "$RUNNER_TEMP/ze-preview/ze-${VERSION}-linux-arm64.tar.gz" "$stage/ze-${VERSION}-linux-arm64.tar.gz"
+          git -C ze archive --format=tar --prefix="ze-${VERSION}/" "$COMMIT" | gzip -n > "$stage/ze-${VERSION}-source.tar.gz"
+          cp "$RUNNER_TEMP/ze-preview/manifest.json" "$stage/manifest.json"
+          (
+            cd "$stage"
+            LC_ALL=C sha256sum \
+              "manifest.json" \
+              "ze-${VERSION}-linux-amd64.tar.gz" \
+              "ze-${VERSION}-linux-arm64.tar.gz" \
+              "ze-${VERSION}-source.tar.gz" \
+              > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+      - name: Hand pre-release assets to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prerelease-assets
+          path: ${{ runner.temp }}/prerelease/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Publishes the pre-release without executing any code from ze-software/ze.
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+      BUILD_DATE: ${{ needs.build.outputs.build_date }}
+      COMMIT: ${{ needs.source.outputs.commit }}
+      REF: ${{ needs.source.outputs.ref }}
+    steps:
+      - name: Download pre-release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prerelease-assets
+          path: ${{ runner.temp }}/prerelease
+      - name: Verify staged asset set and checksums
+        run: |
+          stage="$RUNNER_TEMP/prerelease"
+          if [[ ! $VERSION =~ ^nightly-[0-9]{2}\.[0-9]{2}\.[1-7][0-9]$ ]]; then
+            echo "::error::Invalid pre-release version '$VERSION'."
+            exit 1
+          fi
+          if [[ ! $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid source commit '$COMMIT'."
+            exit 1
+          fi
+          expected=$(printf '%s\n' \
+            "SHA256SUMS" \
+            "manifest.json" \
+            "ze-${VERSION}-linux-amd64.tar.gz" \
+            "ze-${VERSION}-linux-arm64.tar.gz" \
+            "ze-${VERSION}-source.tar.gz" \
+            | LC_ALL=C sort)
+          actual=$(find "$stage" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+          if [[ $actual != "$expected" ]]; then
+            echo "::error::Staged asset list does not match the expected 5 files."
+            printf 'Expected:\n%s\nActual:\n%s\n' "$expected" "$actual"
+            exit 1
+          fi
+          (
+            cd "$stage"
+            sha256sum --check SHA256SUMS
+          )
+      - name: Refuse existing release or tag
+        run: |
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release '$VERSION' already exists in $GITHUB_REPOSITORY. Refusing to overwrite it."
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "::error::Tag '$VERSION' already exists in $GITHUB_REPOSITORY. Refusing to overwrite it."
+            exit 1
+          fi
+      - name: Write release notes
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          # Ze ${VERSION} (pre-release snapshot)
+
+          Unsigned pre-release snapshot built from \`ze-software/ze\` ref \`${REF}\` (commit \`${COMMIT}\`) on ${BUILD_DATE}.
+
+          - **No backwards-compatibility guarantee:** configurations, CLI commands, and APIs may change until the first stable release.
+          - **Self-contained source (AGPLv3):** \`ze-${VERSION}-source.tar.gz\` contains the exact corresponding Ze source tree so this snapshot remains complete even if \`ze-software/ze\` git history changes.
+          - **Unsigned development build:** checksums detect damaged downloads, not a hostile build.
+
+          ## Verify downloads
+
+          \`\`\`sh
+          sha256sum --check --ignore-missing SHA256SUMS
+          \`\`\`
+          EOF
+      - name: Create GitHub Pre-release
+        run: |
+          stage="$RUNNER_TEMP/prerelease"
+          url=$(gh release create "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --latest=false \
+            --title "Ze $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "$stage/ze-${VERSION}-linux-amd64.tar.gz" \
+            "$stage/ze-${VERSION}-linux-arm64.tar.gz" \
+            "$stage/ze-${VERSION}-source.tar.gz" \
+            "$stage/manifest.json" \
+            "$stage/SHA256SUMS")
+          echo "Created pre-release: $url" | tee -a "$GITHUB_STEP_SUMMARY"
